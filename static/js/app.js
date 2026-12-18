@@ -35,6 +35,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
     /** @type {number} Saliency ROI Cutoff percentage (10 - 95) */
     saliencyCutoff: 70,
+
+    /** @type {Array<Object>} Batch MRI triage queue items */
+    batchQueue: [],
+
+    /** @type {string|null} Currently selected queue item ID */
+    activeQueueId: null,
+
+    /** @type {boolean} Whether batch processing is currently running */
+    isBatchRunning: false,
   };
 
 
@@ -177,6 +186,17 @@ document.addEventListener('DOMContentLoaded', () => {
     dotCrosshair:       document.getElementById('dot-crosshair'),
     btnRestoreDefaults: document.getElementById('btn-restore-defaults'),
     protocolToggles:    document.querySelectorAll('.protocol-toggle'),
+
+    // Batch Triage Queue — Sidebar
+    triageQueueCount:    document.getElementById('triage-queue-count'),
+    btnClearQueue:       document.getElementById('btn-clear-queue'),
+    triageProgressWrap:  document.getElementById('triage-progress-wrap'),
+    triageProgressLabel: document.getElementById('triage-progress-label'),
+    triageProgressPct:   document.getElementById('triage-progress-pct'),
+    triageProgressFill:  document.getElementById('triage-progress-fill'),
+    triageQueueList:     document.getElementById('triage-queue-list'),
+    triageQueueEmpty:    document.getElementById('triage-queue-empty'),
+    btnQueueSamples:     document.getElementById('btn-queue-samples'),
 
     // Help Modal
     helpModal:      document.getElementById('help-modal'),
@@ -392,28 +412,20 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   /**
-   * Handles selected MRI image file, reads preview, and prepares UI.
+   * Previews a File object in Panel A and overlay underlays.
    * @param {File} file
    */
-  function handleFileSelected(file) {
+  function previewRawFile(file) {
     if (!file) return;
-
-    state.currentFile = file;
-    dom.dropzoneLabel.textContent = file.name;
-    dom.btnAnalyze.disabled = false;
-    dom.btnAnalyze.removeAttribute('aria-disabled');
-
-    // Read and preview the raw scan + underlays
     const reader = new FileReader();
     reader.onload = e => {
       const dataUrl = e.target.result;
+      if (dom.imgRaw) {
+        dom.imgRaw.src = dataUrl;
+        dom.imgRaw.classList.remove('hidden');
+      }
+      if (dom.phRaw) dom.phRaw.style.display = 'none';
 
-      // Panel A: raw scan
-      dom.imgRaw.src = dataUrl;
-      dom.imgRaw.classList.remove('hidden');
-      dom.phRaw.style.display = 'none';
-
-      // Underlay for Grad-CAM, Grad-CAM++, Segmentation
       [dom.imgUnderlayGradcam, dom.imgUnderlayGradcamPP, dom.imgUnderlaySeg].forEach(img => {
         if (img) {
           img.src = dataUrl;
@@ -422,10 +434,235 @@ document.addEventListener('DOMContentLoaded', () => {
       });
     };
     reader.readAsDataURL(file);
+  }
+
+  /**
+   * Returns clinical triage sort rank for a batch queue item.
+   * Order: High -> Moderate -> Low -> Uncertain -> Clear -> Pending -> Failed.
+   */
+  function getTriageSortTuple(item) {
+    if (item.status === 'failed') return [6, 0];
+    if (item.status === 'pending' || item.status === 'running') return [5, 0];
+    const r = item.result || {};
+    if (!r.is_tumor) return [4, -(r.confidence || 0)];
+    const sevRank = { High: 0, Moderate: 1, Low: 2, Uncertain: 3 };
+    const rank = sevRank[r.severity] != null ? sevRank[r.severity] : 3;
+    return [rank, -(r.confidence || 0)];
+  }
+
+  function sortTriageQueue() {
+    state.batchQueue.sort((a, b) => {
+      const [ra, ca] = getTriageSortTuple(a);
+      const [rb, cb] = getTriageSortTuple(b);
+      if (ra !== rb) return ra - rb;
+      return ca - cb;
+    });
+  }
+
+  function getQueueBadgeInfo(item) {
+    if (item.status === 'running') return { label: 'Running', cls: 'triage-badge--running' };
+    if (item.status === 'pending') return { label: 'Pending', cls: 'triage-badge--pending' };
+    if (item.status === 'failed')  return { label: 'Failed',  cls: 'triage-badge--failed' };
+    const r = item.result || {};
+    if (!r.is_tumor) return { label: 'Clear', cls: 'triage-badge--clear' };
+    const sev = String(r.severity || 'Uncertain').toLowerCase();
+    return { label: r.severity || 'Uncertain', cls: `triage-badge--${sev}` };
+  }
+
+  function updateAnalyzeButtonLabel() {
+    if (!dom.btnAnalyze || state.isBatchRunning) return;
+    const labelSpan = dom.btnAnalyze.querySelector('span');
+    if (!labelSpan) return;
+    const count = state.batchQueue.length;
+    if (count > 1) {
+      const pendingCount = state.batchQueue.filter(i => i.status === 'pending').length;
+      labelSpan.textContent = pendingCount > 0 ? `Analyze Batch (${pendingCount})` : `Re-Run Batch (${count})`;
+    } else {
+      labelSpan.textContent = 'Analyze MRI Scan';
+    }
+  }
+
+  function renderTriageQueue() {
+    const queue = state.batchQueue;
+    if (dom.triageQueueCount) {
+      const done = queue.filter(i => i.status === 'completed').length;
+      dom.triageQueueCount.textContent = queue.length > 0 && done > 0
+        ? `${done}/${queue.length} Done`
+        : `${queue.length} Scan${queue.length !== 1 ? 's' : ''}`;
+    }
+    if (dom.btnClearQueue) {
+      dom.btnClearQueue.classList.toggle('hidden', queue.length === 0 || state.isBatchRunning);
+    }
+    if (!dom.triageQueueList) return;
+
+    dom.triageQueueList.innerHTML = '';
+    if (queue.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'triage-queue-empty';
+      empty.id = 'triage-queue-empty';
+      empty.textContent = 'Drop or select multiple MRI files to prioritize studies by severity.';
+      dom.triageQueueList.appendChild(empty);
+      updateAnalyzeButtonLabel();
+      return;
+    }
+
+    queue.forEach(item => {
+      const row = document.createElement('div');
+      row.className = `triage-queue-item${item.id === state.activeQueueId ? ' active' : ''}`;
+      row.setAttribute('role', 'listitem');
+      row.tabIndex = 0;
+
+      let subText = 'Queued for evaluation';
+      if (item.status === 'running') subText = 'Running Tri-Ensemble XAI…';
+      else if (item.status === 'failed') subText = item.error || 'Inference failed';
+      else if (item.status === 'completed' && item.result) {
+        subText = `${item.result.confidence.toFixed(1)}% • ${item.result.class_name}`;
+      }
+
+      const badge = getQueueBadgeInfo(item);
+      row.innerHTML = `
+        <div class="triage-item-main">
+          <span class="triage-item-name" title="${escapeHtml(item.file.name)}">${escapeHtml(item.file.name)}</span>
+          <span class="triage-item-sub">${escapeHtml(subText)}</span>
+        </div>
+        <div class="triage-item-aside">
+          <span class="triage-badge ${badge.cls}">${escapeHtml(badge.label)}</span>
+          ${state.isBatchRunning ? '' : `
+            <button type="button" class="triage-remove-btn" data-remove-id="${escapeHtml(item.id)}" aria-label="Remove ${escapeHtml(item.file.name)} from queue" title="Remove">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          `}
+        </div>
+      `;
+
+      row.addEventListener('click', e => {
+        const rmBtn = e.target.closest('.triage-remove-btn');
+        if (rmBtn) {
+          e.stopPropagation();
+          removeQueueItem(item.id);
+          return;
+        }
+        selectQueueItem(item);
+      });
+
+      row.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          selectQueueItem(item);
+        }
+      });
+
+      dom.triageQueueList.appendChild(row);
+    });
+
+    updateAnalyzeButtonLabel();
+  }
+
+  function selectQueueItem(item) {
+    if (!item) return;
+    state.activeQueueId = item.id;
+    state.currentFile = item.file;
+    if (dom.dropzoneLabel) dom.dropzoneLabel.textContent = item.file.name;
+    if (dom.btnAnalyze && !state.isBatchRunning) {
+      dom.btnAnalyze.disabled = false;
+      dom.btnAnalyze.removeAttribute('aria-disabled');
+    }
+
+    if (item.status === 'completed' && item.result) {
+      renderResults(item.result, item.clientMs || 0, { skipHistory: true });
+    } else {
+      previewRawFile(item.file);
+      resetOverlays();
+      setVerdictReady();
+    }
+    renderTriageQueue();
+  }
+
+  function removeQueueItem(id) {
+    if (state.isBatchRunning) return;
+    state.batchQueue = state.batchQueue.filter(i => i.id !== id);
+    if (state.activeQueueId === id) {
+      state.activeQueueId = state.batchQueue[0]?.id || null;
+      if (state.batchQueue[0]) {
+        selectQueueItem(state.batchQueue[0]);
+        return;
+      }
+      resetStudio();
+      return;
+    }
+    renderTriageQueue();
+  }
+
+  function clearTriageQueue() {
+    if (state.isBatchRunning) return;
+    state.batchQueue = [];
+    state.activeQueueId = null;
+    if (dom.triageProgressWrap) dom.triageProgressWrap.classList.add('hidden');
+    renderTriageQueue();
+  }
+
+  function enqueueBatchFiles(fileList) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0) return;
+
+    if (files.length === 1 && state.batchQueue.length === 0) {
+      handleFileSelected(files[0]);
+      return;
+    }
+
+    const added = files.map((file, idx) => ({
+      id: `q-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+      file,
+      status: 'pending',
+      result: null,
+      error: null,
+      clientMs: 0,
+    }));
+
+    state.batchQueue.push(...added);
+    if (!state.activeQueueId && added[0]) {
+      state.activeQueueId = added[0].id;
+      state.currentFile = added[0].file;
+      previewRawFile(added[0].file);
+      resetOverlays();
+      setVerdictReady();
+    }
+
+    if (dom.dropzoneLabel) {
+      dom.dropzoneLabel.textContent = `${state.batchQueue.length} scans queued for triage`;
+    }
+    if (dom.btnAnalyze) {
+      dom.btnAnalyze.disabled = false;
+      dom.btnAnalyze.removeAttribute('aria-disabled');
+    }
+    renderTriageQueue();
+  }
+
+  /**
+   * Handles selected MRI image file, reads preview, and prepares UI.
+   * @param {File} file
+   */
+  function handleFileSelected(file) {
+    if (!file) return;
+
+    if (state.batchQueue.length > 0 && !state.isBatchRunning) {
+      state.batchQueue = [];
+      state.activeQueueId = null;
+      if (dom.triageProgressWrap) dom.triageProgressWrap.classList.add('hidden');
+      renderTriageQueue();
+    }
+
+    state.currentFile = file;
+    dom.dropzoneLabel.textContent = file.name;
+    dom.btnAnalyze.disabled = false;
+    dom.btnAnalyze.removeAttribute('aria-disabled');
+
+    previewRawFile(file);
 
     // Reset previous overlays and verdict
     resetOverlays();
     setVerdictReady();
+    updateAnalyzeButtonLabel();
   }
 
   /** Hides all heatmap overlays and restores placeholders. */
@@ -453,12 +690,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
   /** Resets the entire studio to empty state */
   function resetStudio() {
+    if (state.isBatchRunning) return;
     state.currentFile = null;
     state.lastResult = null;
+    state.batchQueue = [];
+    state.activeQueueId = null;
 
     if (dom.fileInput) dom.fileInput.value = '';
-    dom.dropzoneLabel.textContent = 'Drag & drop MRI image here';
+    dom.dropzoneLabel.textContent = 'Drag & drop MRI image(s) here';
     dom.btnAnalyze.disabled = true;
+    if (dom.triageProgressWrap) dom.triageProgressWrap.classList.add('hidden');
+    renderTriageQueue();
 
     // Reset raw preview
     if (dom.imgRaw) {
@@ -507,10 +749,11 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   dom.btnReset?.addEventListener('click', resetStudio);
+  dom.btnClearQueue?.addEventListener('click', clearTriageQueue);
 
-  // File input change event
+  // File input change event (supports single or multi-file batch selection)
   dom.fileInput?.addEventListener('change', e => {
-    if (e.target.files?.[0]) handleFileSelected(e.target.files[0]);
+    if (e.target.files?.length) enqueueBatchFiles(e.target.files);
   });
 
   // Drag & drop events
@@ -520,7 +763,7 @@ document.addEventListener('DOMContentLoaded', () => {
   dom.dropzone?.addEventListener('drop', e => {
     e.preventDefault();
     dom.dropzone.classList.remove('dragover');
-    if (e.dataTransfer?.files?.[0]) handleFileSelected(e.dataTransfer.files[0]);
+    if (e.dataTransfer?.files?.length) enqueueBatchFiles(e.dataTransfer.files);
   });
 
   // Dropzone keyboard navigation
@@ -562,20 +805,45 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
 
+  dom.btnQueueSamples?.addEventListener('click', async () => {
+    if (state.isBatchRunning) return;
+    dom.btnQueueSamples.disabled = true;
+    dom.dropzoneLabel.textContent = 'Loading 4 benchmark scans…';
+    try {
+      const files = await Promise.all(
+        Array.from(dom.sampleBtns).map(async btn => {
+          const res = await fetch(btn.dataset.sample);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          const name = `${(btn.dataset.label || 'sample').replace(/\s+/g, '_')}.jpg`;
+          return new File([blob], name, { type: 'image/jpeg' });
+        })
+      );
+      clearTriageQueue();
+      enqueueBatchFiles(files);
+    } catch (err) {
+      dom.dropzoneLabel.textContent = 'Failed to queue sample scans';
+      console.error('[BrainTumorXAI] Sample batch error:', err);
+    } finally {
+      dom.btnQueueSamples.disabled = false;
+    }
+  });
+
+
   /* ============================================================
-     9. INFERENCE — Run Tri-Ensemble XAI
+     9. INFERENCE — Run Tri-Ensemble XAI (Single & Batch Queue)
      ============================================================ */
 
   /** Sets the analyze button into loading state. */
-  function setAnalyzeBtnLoading(loading) {
+  function setAnalyzeBtnLoading(loading, labelText) {
     dom.btnAnalyze.disabled = loading;
 
     if (loading) {
       dom.btnAnalyze.innerHTML = `
-        <svg viewBox="0 0 24 24" style="animation:spin 0.9s linear infinite; width:16px; height:16px; stroke:currentColor; fill:none; stroke-width:2; stroke-linecap:round;">
+        <svg viewBox="0 0 24 24" class="analyze-spinner">
           <circle cx="12" cy="12" r="10" stroke-dasharray="31.4" stroke-dashoffset="10"/>
         </svg>
-        <span>Computing XAI…</span>
+        <span>${escapeHtml(labelText || 'Computing XAI…')}</span>
       `;
     } else {
       dom.btnAnalyze.innerHTML = `
@@ -584,36 +852,103 @@ document.addEventListener('DOMContentLoaded', () => {
         </svg>
         <span>Analyze MRI Scan</span>
       `;
+      updateAnalyzeButtonLabel();
     }
   }
 
-  dom.btnAnalyze?.addEventListener('click', async () => {
-    if (!state.currentFile) return;
-
+  async function runSingleInference(file) {
     const formData = new FormData();
-    formData.append('file', state.currentFile);
+    formData.append('file', file);
     formData.append('use_tta', String(dom.toggleTta?.checked ?? false));
     const activeColormap = dom.selectColormap ? dom.selectColormap.value : (state.selectedColormap || 'jet');
     formData.append('colormap', activeColormap);
 
     const t0 = performance.now();
-    setAnalyzeBtnLoading(true);
+    const res = await fetch('/api/predict', { method: 'POST', body: formData });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Server error ${res.status}`);
+    }
+    const data = await res.json();
+    const clientMs = Math.round(performance.now() - t0);
+    return { data, clientMs };
+  }
+
+  async function runBatchTriageQueue() {
+    const queue = state.batchQueue;
+    if (queue.length === 0) return;
+
+    const targets = queue.some(i => i.status === 'pending')
+      ? queue.filter(i => i.status === 'pending')
+      : queue;
+
+    state.isBatchRunning = true;
+    if (dom.triageProgressWrap) dom.triageProgressWrap.classList.remove('hidden');
+
+    let processed = 0;
+    const total = targets.length;
+    const updateProgress = (text) => {
+      const pct = Math.round((processed / Math.max(1, total)) * 100);
+      if (dom.triageProgressLabel) dom.triageProgressLabel.textContent = text;
+      if (dom.triageProgressPct) dom.triageProgressPct.textContent = `${pct}%`;
+      if (dom.triageProgressFill) dom.triageProgressFill.style.width = `${pct}%`;
+    };
+
+    updateProgress(`Starting 0 / ${total}…`);
+    renderTriageQueue();
 
     try {
-      const res = await fetch('/api/predict', {
-        method: 'POST',
-        body: formData,
-      });
+      for (const item of targets) {
+        item.status = 'running';
+        item.error = null;
+        setAnalyzeBtnLoading(true, `Triaging ${processed + 1}/${total}…`);
+        renderTriageQueue();
 
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || `Server error ${res.status}`);
+        try {
+          const { data, clientMs } = await runSingleInference(item.file);
+          item.status = 'completed';
+          item.result = data;
+          item.clientMs = clientMs;
+          appendHistoryRow(data);
+        } catch (err) {
+          item.status = 'failed';
+          item.error = err.message;
+        }
+
+        processed += 1;
+        sortTriageQueue();
+        updateProgress(`Completed ${processed} / ${total}`);
+        renderTriageQueue();
       }
 
-      const data = await res.json();
-      state.lastResult = data;
+      const topCompleted = state.batchQueue.find(i => i.status === 'completed');
+      if (topCompleted) {
+        selectQueueItem(topCompleted);
+      }
+      if (dom.dropzoneLabel) {
+        dom.dropzoneLabel.textContent = `Batch complete (${processed} scans triaged)`;
+      }
+    } finally {
+      state.isBatchRunning = false;
+      setAnalyzeBtnLoading(false);
+      renderTriageQueue();
+    }
+  }
 
-      const clientMs = Math.round(performance.now() - t0);
+  dom.btnAnalyze?.addEventListener('click', async () => {
+    if (state.isBatchRunning) return;
+
+    if (state.batchQueue.length > 1) {
+      await runBatchTriageQueue();
+      return;
+    }
+
+    if (!state.currentFile) return;
+
+    setAnalyzeBtnLoading(true, 'Computing XAI…');
+    try {
+      const { data, clientMs } = await runSingleInference(state.currentFile);
+      state.lastResult = data;
       renderResults(data, clientMs);
     } catch (err) {
       console.error('[BrainTumorXAI] Inference error:', err);
@@ -632,8 +967,9 @@ document.addEventListener('DOMContentLoaded', () => {
    * Populates all UI panels with inference results.
    * @param {Object} data      - API /api/predict response
    * @param {number} clientMs  - Total client round-trip ms
+   * @param {Object} [opts]    - Optional flags ({ skipHistory })
    */
-  function renderResults(data, clientMs) {
+  function renderResults(data, clientMs, opts = {}) {
     state.lastResult = data;
     if (data.colormap) {
       state.selectedColormap = data.colormap;
@@ -644,6 +980,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (data.img_cropped_b64) {
       const scanSrc = `data:image/png;base64,${data.img_cropped_b64}`;
       if (dom.imgRaw) dom.imgRaw.src = scanSrc;
+      if (dom.phRaw) dom.phRaw.style.display = 'none';
+      if (dom.imgRaw) dom.imgRaw.classList.remove('hidden');
       [dom.imgUnderlayGradcam, dom.imgUnderlayGradcamPP, dom.imgUnderlaySeg].forEach(img => {
         if (img) {
           img.src = scanSrc;
@@ -657,7 +995,9 @@ document.addEventListener('DOMContentLoaded', () => {
     renderConfidenceGauge(data);
     renderBiomarkers(data, clientMs);
     renderProbabilities(data);
-    appendHistoryRow(data);
+    if (!opts.skipHistory) {
+      appendHistoryRow(data);
+    }
 
     if (data.heatmap_raw_b64) {
       loadCachedHeatmapImages(

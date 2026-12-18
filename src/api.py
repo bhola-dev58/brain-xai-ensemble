@@ -5,6 +5,7 @@ Endpoints:
     GET  /api/health               — Liveness and model readiness probe (public).
     GET  /api/models               — Architecture telemetry and ensemble weights (public).
     POST /api/predict              — Brain MRI classification with Grad-CAM and Grad-CAM++ overlays (protected).
+    POST /api/predict/batch        — Batch MRI upload & severity-sorted triage processing (protected).
     POST /api/report               — Generates downloadable clinical PDF diagnostic report (protected).
     GET  /api/reports/{analysis_id} — Securely retrieves a previously generated report by analysis ID (protected).
     GET  /api/history              — Securely retrieves paginated patient case history records (protected).
@@ -21,7 +22,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Optional
+from typing import List, Optional
 
 import cv2
 import numpy as np
@@ -348,26 +349,93 @@ def get_models_info() -> dict:
     }
 
 
-# ------------------------------------------------------------------ #
-# Protected Endpoints (Inference, Reporting, and History)
-# ------------------------------------------------------------------ #
-@app.post(
-    "/api/predict",
-    summary="Predict brain tumor from MRI",
-    description=(
-        "Upload a brain MRI image (JPEG/PNG/DICOM). "
-        "Returns classification result, confidence score, uncertainty entropy, "
-        "individual model votes, and base64-encoded Grad-CAM and Grad-CAM++ overlays."
-    ),
-    tags=["Inference"],
-)
-async def predict(
-    file: UploadFile = File(..., description="Brain MRI image file (JPEG, PNG, or DICOM)"),
-    use_tta: bool = Form(False, description="Enable 5-pass Test-Time Augmentation (TTA)"),
-    colormap: str = Form("jet", description="Colormap for XAI saliency overlay (jet, turbo, inferno, viridis)"),
-    _auth: Optional[str] = Depends(require_api_key),
-) -> JSONResponse:
-    """Performs full Tri-Ensemble inference with multi-modal XAI overlays."""
+MAX_BATCH_FILES = 20
+_TRIAGE_SEVERITY_RANK = {
+    "High": 0,
+    "Moderate": 1,
+    "Low": 2,
+    "Uncertain": 3,
+    "Normal": 4,
+    "Clear": 4,
+    "N/A": 5,
+}
+
+
+def _get_triage_sort_key(item: dict) -> tuple:
+    """Sort key placing highest clinical severity & tumor confidence first."""
+    if item.get("status") == "FAILED":
+        return (6, 0.0)
+    if not item.get("is_tumor", False):
+        return (4, -float(item.get("confidence", 0.0)))
+    sev_rank = _TRIAGE_SEVERITY_RANK.get(item.get("severity", "Uncertain"), 3)
+    return (sev_rank, -float(item.get("confidence", 0.0)))
+
+
+def _serialize_prediction_payload(
+    result: dict,
+    colormap: str,
+    include_visuals: bool = True,
+) -> dict:
+    """Serializes predict_tumor_logic output into the canonical API JSON payload."""
+    pred_breakdown = {
+        cls: round(float(prob) * 100, 4)
+        for cls, prob in zip(result["classes"], result["avg_pred"])
+    }
+    individual_probs = {
+        m_name: {
+            cls: round(float(p) * 100, 4) for cls, p in zip(result["classes"], probs)
+        }
+        for m_name, probs in result.get("pred_dict", {}).items()
+    }
+
+    payload = {
+        "analysis_id": result.get("analysis_id"),
+        "timestamp": result.get("timestamp"),
+        "status": result.get("status", "COMPLETED"),
+        "pipeline_version": result.get("pipeline_version"),
+        "provenance": result.get("provenance"),
+        "tta_enabled": result.get("tta_enabled", False),
+        "colormap": result.get("colormap", colormap),
+        "class_name": result["class_name"],
+        "confidence": round(result["confidence"], 2),
+        "confidence_metric": result.get("confidence_metric", "Ensemble Softmax Probability (Uncalibrated)"),
+        "uncertainty_entropy": round(result.get("uncertainty", 0.0), 2),
+        "uncertainty_metric": result.get("uncertainty_metric", "Normalized Shannon Entropy of Softmax Distribution"),
+        "is_tumor": result["is_tumor"],
+        "location": result["location"],
+        "tumor_percentage": round(result["tumor_percentage"], 2),
+        "severity": result["severity"],
+        "severity_color": result["severity_color"],
+        "inference_time_seconds": round(result["inference_time"], 4),
+        "prediction_breakdown": pred_breakdown,
+        "individual_model_breakdown": individual_probs,
+    }
+
+    if include_visuals:
+        hm_raw = result.get("heatmap_raw")
+        hm_pp_raw = result.get("heatmap_pp_raw")
+        tumor_mask = result.get("tumor_mask")
+        cropped = result.get("img")
+        payload.update({
+            "gradcam_overlay_b64": _ndarray_to_base64(result["gradcam_overlay"]),
+            "gradcam_pp_overlay_b64": _ndarray_to_base64(result["gradcam_pp_overlay"]),
+            "segmentation_b64": _ndarray_to_base64(result["segmentation_img"]),
+            "tumor_mask_b64": _ndarray_to_base64(tumor_mask) if tumor_mask is not None else None,
+            "heatmap_raw_b64": _ndarray_to_base64(np.uint8(np.clip(hm_raw, 0, 1) * 255)) if hm_raw is not None else None,
+            "heatmap_pp_raw_b64": _ndarray_to_base64(np.uint8(np.clip(hm_pp_raw, 0, 1) * 255)) if hm_pp_raw is not None else None,
+            "img_cropped_b64": _ndarray_to_base64(cropped) if cropped is not None else None,
+        })
+
+    return payload
+
+
+async def _execute_scan_pipeline(
+    file: UploadFile,
+    use_tta: bool,
+    colormap: str,
+    include_visuals: bool = True,
+) -> dict:
+    """Validates, infers, logs, and serializes one uploaded MRI scan."""
     safe_name = sanitize_filename(file.filename)
     logger.info(f"Processing prediction request: tta_enabled={use_tta} colormap={colormap}")
 
@@ -376,9 +444,6 @@ async def predict(
 
     if not result.get("is_valid"):
         code = result.get("code", "UNKNOWN_ERROR")
-        aid = result.get("analysis_id")
-        ts = result.get("timestamp")
-        p_ver = result.get("pipeline_version")
         try:
             log_scan(
                 predicted_class="FAILED",
@@ -390,11 +455,11 @@ async def predict(
                 inference_time=0.0,
                 scan_filename=safe_name,
                 input_type="IMAGE",
-                analysis_id=aid,
-                timestamp=ts,
+                analysis_id=result.get("analysis_id"),
+                timestamp=result.get("timestamp"),
                 status="FAILED",
                 error_code=code,
-                pipeline_version=p_ver,
+                pipeline_version=result.get("pipeline_version"),
             )
         except Exception as db_err:
             logger.warning(f"Could not record failed scan in database: {db_err}")
@@ -402,7 +467,6 @@ async def predict(
         status_code = 503 if code == "MODELS_UNAVAILABLE" else 400
         raise HTTPException(status_code=status_code, detail=result.get("error", "Inference failed."))
 
-    # Log analysis to patient history for auditability
     try:
         log_scan(
             predicted_class=result["class_name"],
@@ -423,61 +487,116 @@ async def predict(
     except Exception as log_err:
         logger.warning(f"Could not log scan to database: {log_err}")
 
-    gradcam_b64 = _ndarray_to_base64(result["gradcam_overlay"])
-    gradcam_pp_b64 = _ndarray_to_base64(result["gradcam_pp_overlay"])
-    seg_b64 = _ndarray_to_base64(result["segmentation_img"])
+    payload = _serialize_prediction_payload(result, colormap=colormap, include_visuals=include_visuals)
+    payload["filename"] = safe_name
+    return payload
 
-    hm_raw = result.get("heatmap_raw")
-    hm_raw_b64 = _ndarray_to_base64(np.uint8(np.clip(hm_raw, 0, 1) * 255)) if hm_raw is not None else None
 
-    hm_pp_raw = result.get("heatmap_pp_raw")
-    hm_pp_raw_b64 = _ndarray_to_base64(np.uint8(np.clip(hm_pp_raw, 0, 1) * 255)) if hm_pp_raw is not None else None
+# ------------------------------------------------------------------ #
+# Protected Endpoints (Inference, Reporting, and History)
+# ------------------------------------------------------------------ #
+@app.post(
+    "/api/predict",
+    summary="Predict brain tumor from MRI",
+    description=(
+        "Upload a brain MRI image (JPEG/PNG/DICOM). "
+        "Returns classification result, confidence score, uncertainty entropy, "
+        "individual model votes, and base64-encoded Grad-CAM and Grad-CAM++ overlays."
+    ),
+    tags=["Inference"],
+)
+async def predict(
+    file: UploadFile = File(..., description="Brain MRI image file (JPEG, PNG, or DICOM)"),
+    use_tta: bool = Form(False, description="Enable 5-pass Test-Time Augmentation (TTA)"),
+    colormap: str = Form("jet", description="Colormap for XAI saliency overlay (jet, turbo, inferno, viridis)"),
+    _auth: Optional[str] = Depends(require_api_key),
+) -> JSONResponse:
+    """Performs full Tri-Ensemble inference with multi-modal XAI overlays."""
+    payload = await _execute_scan_pipeline(file, use_tta=use_tta, colormap=colormap, include_visuals=True)
+    return JSONResponse(status_code=200, content=payload)
 
-    tumor_mask = result.get("tumor_mask")
-    tumor_mask_b64 = _ndarray_to_base64(tumor_mask) if tumor_mask is not None else None
 
-    img_cropped_b64 = _ndarray_to_base64(result.get("img")) if result.get("img") is not None else None
+@app.post(
+    "/api/predict/batch",
+    summary="Batch predict and triage multiple MRI scans",
+    description=(
+        f"Upload up to {MAX_BATCH_FILES} brain MRI images (JPEG/PNG/DICOM). "
+        "Returns triage-sorted diagnostic results with per-file error isolation."
+    ),
+    tags=["Inference"],
+)
+async def predict_batch(
+    files: List[UploadFile] = File(..., description="List of brain MRI image files"),
+    use_tta: bool = Form(False, description="Enable 5-pass Test-Time Augmentation (TTA)"),
+    colormap: str = Form("jet", description="Colormap for XAI saliency overlay (jet, turbo, inferno, viridis)"),
+    include_visuals: bool = Form(False, description="Include base64 XAI overlays for each scan"),
+    _auth: Optional[str] = Depends(require_api_key),
+) -> JSONResponse:
+    """Processes a batch of MRI scans and returns them ranked by clinical triage priority."""
+    if not files:
+        raise HTTPException(status_code=400, detail="At least one MRI scan file is required.")
+    if len(files) > MAX_BATCH_FILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Batch limit exceeded: maximum {MAX_BATCH_FILES} files per request.",
+        )
 
-    pred_breakdown = {}
-    for cls, prob in zip(result["classes"], result["avg_pred"]):
-        pred_breakdown[cls] = round(float(prob) * 100, 4)
+    batch_results = []
+    completed_count = 0
+    failed_count = 0
+    high_priority_count = 0
 
-    individual_probs = {}
-    for m_name, probs in result.get("pred_dict", {}).items():
-        individual_probs[m_name] = {
-            cls: round(float(p) * 100, 4) for cls, p in zip(result["classes"], probs)
-        }
+    for idx, upload_file in enumerate(files):
+        safe_name = sanitize_filename(upload_file.filename)
+        try:
+            item = await _execute_scan_pipeline(
+                upload_file,
+                use_tta=use_tta,
+                colormap=colormap,
+                include_visuals=include_visuals,
+            )
+            item["queue_index"] = idx
+            completed_count += 1
+            if item.get("is_tumor") and item.get("severity") in ("High", "Moderate"):
+                high_priority_count += 1
+            batch_results.append(item)
+        except HTTPException as http_err:
+            failed_count += 1
+            batch_results.append({
+                "queue_index": idx,
+                "filename": safe_name,
+                "status": "FAILED",
+                "status_code": http_err.status_code,
+                "error": str(http_err.detail),
+                "is_tumor": False,
+                "confidence": 0.0,
+                "severity": "N/A",
+            })
+        except Exception as err:
+            logger.error(f"Unexpected batch item failure for {safe_name}: {err}")
+            failed_count += 1
+            batch_results.append({
+                "queue_index": idx,
+                "filename": safe_name,
+                "status": "FAILED",
+                "status_code": 500,
+                "error": "Internal processing error.",
+                "is_tumor": False,
+                "confidence": 0.0,
+                "severity": "N/A",
+            })
+
+    batch_results.sort(key=_get_triage_sort_key)
 
     return JSONResponse(
         status_code=200,
         content={
-            "analysis_id": result.get("analysis_id"),
-            "timestamp": result.get("timestamp"),
-            "status": result.get("status", "COMPLETED"),
-            "pipeline_version": result.get("pipeline_version"),
-            "provenance": result.get("provenance"),
-            "tta_enabled": result.get("tta_enabled", False),
-            "colormap": result.get("colormap", colormap),
-            "class_name": result["class_name"],
-            "confidence": round(result["confidence"], 2),
-            "confidence_metric": result.get("confidence_metric", "Ensemble Softmax Probability (Uncalibrated)"),
-            "uncertainty_entropy": round(result.get("uncertainty", 0.0), 2),
-            "uncertainty_metric": result.get("uncertainty_metric", "Normalized Shannon Entropy of Softmax Distribution"),
-            "is_tumor": result["is_tumor"],
-            "location": result["location"],
-            "tumor_percentage": round(result["tumor_percentage"], 2),
-            "severity": result["severity"],
-            "severity_color": result["severity_color"],
-            "inference_time_seconds": round(result["inference_time"], 4),
-            "prediction_breakdown": pred_breakdown,
-            "individual_model_breakdown": individual_probs,
-            "gradcam_overlay_b64": gradcam_b64,
-            "gradcam_pp_overlay_b64": gradcam_pp_b64,
-            "segmentation_b64": seg_b64,
-            "tumor_mask_b64": tumor_mask_b64,
-            "heatmap_raw_b64": hm_raw_b64,
-            "heatmap_pp_raw_b64": hm_pp_raw_b64,
-            "img_cropped_b64": img_cropped_b64,
+            "batch_id": f"BATCH-{uuid.uuid4().hex[:10].upper()}",
+            "total_files": len(files),
+            "completed_count": completed_count,
+            "failed_count": failed_count,
+            "high_priority_count": high_priority_count,
+            "results": batch_results,
         },
     )
 

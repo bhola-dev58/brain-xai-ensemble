@@ -80,6 +80,7 @@ All endpoints are hosted on `http://localhost:8000`:
 | `GET` | `/api/health` | Liveness probe and model readiness status | Public |
 | `GET` | `/api/models` | Active model telemetry and ensemble weights | Public |
 | `POST` | `/api/predict` | MRI upload → ensemble classification, Grad-CAM, segmentation | Validated upload |
+| `POST` | `/api/predict/batch` | Multi-MRI upload (up to 20 files) → severity-sorted triage queue | Validated upload |
 | `POST` | `/api/report` | Generates clinical PDF report for a diagnostic case | Validated payload |
 | `GET` | `/api/reports/{id}` | Downloads generated PDF report by analysis ID | Path sanitized |
 | `GET` | `/api/history` | Paginated patient scan history records | Query validated |

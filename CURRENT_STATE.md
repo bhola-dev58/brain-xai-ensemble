@@ -10,6 +10,10 @@
 
 All listed features have been cross-verified against the active codebase and automated test suite:
 
+- [x] **Batch MRI Upload & Triage Queue (Task 2.2)**:
+  - Backend `POST /api/predict/batch` endpoint (`src/api.py`) supporting up to 20 files per batch with per-file error isolation and clinical triage sorting (`High` → `Moderate` → `Low` → `Uncertain` → `Normal`).
+  - Multi-file drag-and-drop/picker support, `"Queue All 4"` benchmark loader, live progress bar, and severity-sorted Batch Triage Queue in the PACS sidebar (`static/index.html`, `static/css/style.css`, `static/js/app.js`).
+  - Click-to-inspect queued studies directly in the Quad-View Saliency Viewport without duplicating history rows.
 - [x] **One-Command Docker Setup & Automated Model Provisioning**:
   - `docker compose up --build` launches the full PACS Clinical Workstation with zero manual weight downloads.
   - Dedicated `brain-tumor-models` volume prevents empty host directory masking and caches Phase 3 models (`convnext_full_best.keras`, `inception_full_best.keras`, `densenet_full_best.keras`).
@@ -61,6 +65,13 @@ All listed features have been cross-verified against the active codebase and aut
 
 ## 2. Recently Completed Work
 
+- **Task 2.2 — Batch MRI Upload & Triage Queue (2026-12-19)**:
+  - `src/api.py`: refactored single-scan inference into `_execute_scan_pipeline()` + `_serialize_prediction_payload()`, and added `POST /api/predict/batch` (`MAX_BATCH_FILES = 20`) with per-file error isolation and `_get_triage_sort_key()` clinical severity ranking.
+  - `static/index.html` & `static/css/style.css`: enabled `multiple` file input, added PACS sidebar Batch Triage Queue section (`.triage-queue-list`, `.triage-progress-wrap`, `.triage-badge--*`) using strictly manual CSS without inline styles or icon borders.
+  - `static/js/app.js`: added `enqueueBatchFiles()`, `runBatchTriageQueue()`, `sortTriageQueue()`, `selectQueueItem()`, `removeQueueItem()`, `clearTriageQueue()`, and `"Queue All 4"` benchmark handler.
+  - `tests/test_batch_triage.py`: **NEW** — 5 tests verifying batch severity sorting, error isolation, visual overlay flag, batch max limit, and UI DOM hooks.
+  - Validation (2026-12-19): `node --check static/js/app.js` → `JS_OK`; `./venv/bin/flake8 src tests --count --select=E9,F63,F7,F82 --show-source --statistics` → `0`; `./venv/bin/pytest tests/ -q` → `300 passed, 1 skipped in 141.86s` (`test_full_stack.py` skipped when server is not running).
+
 - **Frontend Saliency Gradient, Probability Mapping & History MRN Fixes (2026-12-19)**:
   - `static/js/app.js`: added `getClassProb()` resolver in `renderProbabilities()` to match both full API keys (`Glioma Tumor`, `Meningioma Tumor`, `Pituitary Tumor`, `No Tumor`) and short aliases, eliminating `0.00%` probability bar mismatches.
   - `static/js/app.js` & `static/index.html`: changed default ROI cutoff from `Top 30%` (`min="10" max="60"`) to `Top 70%` (`min="10" max="95"`, aligned with `GRADCAM_CLEAN_THRESHOLD = 0.30`) and added a smooth alpha ramp in `blendHeatmapToCanvas()` so Grad-CAM/Grad-CAM++ render full thermal gradients rather than flat red blobs.
@@ -99,15 +110,16 @@ All listed features have been cross-verified against the active codebase and aut
 > [!NOTE]
 > **Historical Record**: The test outcome below was verified on **2026-10-25 at 21:36 local time**. It documents the baseline health of the codebase at that checkpoint and must **not** be presented as real-time proof of subsequent or uncommitted code changes until targeted tests are executed.
 
-- **Verification Date**: 2026-12-19 01:20:29 (local)
+- **Verification Date**: 2026-12-19 01:29:00 (local)
 - **Command Executed**: `./venv/bin/pytest tests/ -q`
 - **Recorded Output**:
   ```text
-  ================== 295 passed, 1 skipped in 98.70s (0:01:38) ===================
+  ================== 300 passed, 1 skipped in 141.86s (0:02:21) ==================
   ```
-- **Recorded Pass Rate**: 100% (295/295 passed, 1 skipped).
+- **Recorded Pass Rate**: 100% (300/300 executed passed, 1 skipped; 83% total coverage).
 - **Verified Test Modules**:
   - `test_api_security.py` (17 tests)
+  - `test_batch_triage.py` (5 tests)
   - `test_deployment_config.py` (7 tests)
   - `test_dicom_and_api_edge_cases.py` (12 tests)
   - `test_dicom_study_series.py` (17 tests)
@@ -140,4 +152,4 @@ All listed features have been cross-verified against the active codebase and aut
 
 - **Pending Work Reference**: All pending work and future tasks are tracked exclusively in [`TASKS.md`](file:///home/bhola-dev58/colledge%20project/Brain_Tumor_Project/TASKS.md).
 - **Mandatory Agent Check**: Before planning or proposing any development task, the agent MUST consult [`TASKS.md`](file:///home/bhola-dev58/colledge%20project/Brain_Tumor_Project/TASKS.md) Section 2 ("Pending Tasks") and select an existing tracked item. The agent must never invent new development tasks outside `TASKS.md` without explicit user confirmation.
-- **Current Active Queue Item**: Task 2.2 — Batch MRI Upload & Triage Queue (see `TASKS.md`).
+- **Current Active Queue Item**: Task 2.3 — Multi-Frame DICOM Volumetric MPR Viewer (see `TASKS.md`).

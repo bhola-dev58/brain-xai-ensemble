@@ -228,6 +228,34 @@
           </div>
         </section>
 
+        <!-- Batch MRI Triage Queue -->
+        <section class="sidebar-section" aria-labelledby="label-triage-queue">
+          <div class="triage-queue-header">
+            <div class="section-heading" id="label-triage-queue">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+              <span>Batch Triage Queue</span>
+            </div>
+            <div class="triage-queue-actions">
+              <span class="triage-count-text" id="triage-queue-count">0 Scans</span>
+              <button type="button" class="triage-clear-btn hidden" id="btn-clear-queue" title="Clear triage queue">Clear</button>
+            </div>
+          </div>
+
+          <div class="triage-progress-wrap hidden" id="triage-progress-wrap" aria-live="polite">
+            <div class="triage-progress-header">
+              <span id="triage-progress-label">Processing batch…</span>
+              <span id="triage-progress-pct">0%</span>
+            </div>
+            <div class="triage-progress-track">
+              <div class="triage-progress-fill" id="triage-progress-fill"></div>
+            </div>
+          </div>
+
+          <div class="triage-queue-list" id="triage-queue-list" role="list" aria-label="Queued MRI studies sorted by severity">
+            <p class="triage-queue-empty" id="triage-queue-empty">Drop or select multiple MRI files to prioritize studies by severity.</p>
+          </div>
+        </section>
+
         <!-- Radiological Window Presets -->
         <section class="sidebar-section" aria-labelledby="label-presets">
           <div class="section-heading" id="label-presets">
@@ -411,7 +439,7 @@
 
               <!-- Drag & Drop Zone -->
               <div class="dropzone" id="mri-dropzone" role="button" aria-label="Drop MRI image or click to browse files" tabindex="0">
-                <input type="file" id="mri-file-input" accept="image/jpeg,image/png,image/webp,.dcm" aria-hidden="true">
+                <input type="file" id="mri-file-input" accept="image/jpeg,image/png,image/webp,.dcm" multiple aria-hidden="true">
                 <div class="dropzone-icon" aria-hidden="true">
                   <svg viewBox="0 0 24 24">
                     <path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/>
@@ -419,10 +447,10 @@
                     <path d="m16 16-4-4-4 4"/>
                   </svg>
                 </div>
-                <p class="dropzone-primary" id="dropzone-label">Drag &amp; drop MRI image here</p>
+                <p class="dropzone-primary" id="dropzone-label">Drag &amp; drop MRI image(s) here</p>
                 <span class="dropzone-divider">or</span>
                 <button type="button" class="btn-browse" id="btn-browse">Browse Files</button>
-                <p class="dropzone-secondary">Supports: JPG, PNG, DICOM (Max 25MB)</p>
+                <p class="dropzone-secondary">Supports: JPG, PNG, DICOM &bull; Single or Batch (Max 25MB)</p>
               </div>
 
               <!-- Action Buttons -->
@@ -439,7 +467,10 @@
 
               <!-- Sample Benchmark Cases -->
               <div class="sample-section">
-                <p class="sample-heading">Sample MRI Scans</p>
+                <div class="sample-heading-row">
+                  <p class="sample-heading">Sample MRI Scans</p>
+                  <button type="button" class="sample-batch-btn" id="btn-queue-samples" title="Queue all 4 sample scans for batch triage">Queue All 4</button>
+                </div>
                 <div class="sample-grid" role="group" aria-label="Sample MRI scans">
                   <button class="sample-btn" data-sample="/samples/sample_glioma.jpg" data-label="Glioma Benchmark">
                     <span class="tag tag--danger">Glioma</span>

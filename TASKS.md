@@ -8,6 +8,10 @@ This file tracks active, pending, and completed tasks across conversations and d
 
 The following tasks have been completed and verified against working code and passing tests:
 
+- [x] **Batch MRI Upload & Triage Queue (Task 2.2, 2026-12-19)**:
+  - Added `POST /api/predict/batch` endpoint with shared scan execution, per-file error isolation, and clinical triage priority sorting (`src/api.py`).
+  - Added multi-file upload, "Queue All 4" sample batch loader, and severity-sorted Batch Triage Queue UI in the PACS sidebar (`static/index.html`, `static/css/style.css`, `static/js/app.js`).
+  - Added unit/API tests (`tests/test_batch_triage.py`, 5 tests).
 - [x] **Render Keep-Alive & Health Monitoring System**:
   - Integrated lightweight `GET /health` endpoint with instantaneous (<1ms) response, zero inference, and component readiness detection (`src/api.py`).
   - Implemented automated health monitor engine (`src/monitor.py`) with exponential backoff, retry handling, latency telemetry, single-instance lock guard, and interruptible sleep.
@@ -61,8 +65,6 @@ The following tasks have been completed and verified against working code and pa
 
 Prioritized backlog of established future enhancements. Agents MUST select from this list rather than inventing new tasks:
 
-- [ ] **Task 2.2 — Batch MRI Upload & Triage Queue**:
-  - Add multi-file upload support and queue processing for batch study evaluation in the PACS sidebar.
 - [ ] **Task 2.3 — Multi-Frame DICOM Volumetric MPR Viewer**:
   - Implement orthogonal multi-planar reconstruction (axial, coronal, sagittal) for 3D DICOM series volumes.
 - [ ] **Task 2.4 — Custom Clinical Report Branding**:
