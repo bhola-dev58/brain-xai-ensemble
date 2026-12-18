@@ -26,10 +26,20 @@ from typing import List, Optional
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Depends, Query, Request, Response, status
+from fastapi import APIRouter, FastAPI, File, Form, HTTPException, UploadFile, Depends, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from PIL import Image
+
+from src.schemas import (
+    BatchPredictResponse,
+    HealthResponse,
+    HistoryResponse,
+    ModelsTelemetryResponse,
+    PredictResponse,
+    ProvenanceResponse,
+    RootHealthResponse,
+)
 
 from src.config import (
     CONVNEXT_VOTE_WEIGHT,
@@ -136,6 +146,9 @@ app = FastAPI(
     redoc_url="/redoc" if ENABLE_DOCS else None,
     openapi_url="/openapi.json" if ENABLE_DOCS else None,
 )
+
+# Versioned API router mounted under both /api (backward compatible) and /api/v1
+api_router = APIRouter()
 
 # ------------------------------------------------------------------ #
 # Request Observability & Tracing Middleware
@@ -292,6 +305,7 @@ async def _read_upload_as_numpy(file: UploadFile) -> np.ndarray:
 # ------------------------------------------------------------------ #
 @app.get(
     "/health",
+    response_model=RootHealthResponse,
     summary="Lightweight Process Liveness & Readiness Probe",
     description="Returns HTTP 200 process liveness with ready flag without invoking ML inference (Public).",
     tags=["System"],
@@ -311,8 +325,9 @@ def root_health_check() -> dict:
     }
 
 
-@app.get(
-    "/api/health",
+@api_router.get(
+    "/health",
+    response_model=HealthResponse,
     summary="Health check",
     description="Returns server status and active ensemble status (Public).",
     tags=["System"],
@@ -329,8 +344,9 @@ def health_check() -> dict:
     }
 
 
-@app.get(
-    "/api/models",
+@api_router.get(
+    "/models",
+    response_model=ModelsTelemetryResponse,
     summary="Model Ensemble Telemetry",
     description="Returns active model architectures and dynamic ensemble voting weights (Public).",
     tags=["System"],
@@ -440,7 +456,8 @@ async def _execute_scan_pipeline(
     logger.info(f"Processing prediction request: tta_enabled={use_tta} colormap={colormap}")
 
     img = await _read_upload_as_numpy(file)
-    result = predict_tumor_logic(img, use_tta=use_tta, colormap=colormap)
+    # Offload CPU-bound Tri-Ensemble & Grad-CAM inference so the async event loop stays responsive
+    result = await asyncio.to_thread(predict_tumor_logic, img, use_tta=use_tta, colormap=colormap)
 
     if not result.get("is_valid"):
         code = result.get("code", "UNKNOWN_ERROR")
@@ -495,8 +512,9 @@ async def _execute_scan_pipeline(
 # ------------------------------------------------------------------ #
 # Protected Endpoints (Inference, Reporting, and History)
 # ------------------------------------------------------------------ #
-@app.post(
-    "/api/predict",
+@api_router.post(
+    "/predict",
+    response_model=PredictResponse,
     summary="Predict brain tumor from MRI",
     description=(
         "Upload a brain MRI image (JPEG/PNG/DICOM). "
@@ -510,14 +528,14 @@ async def predict(
     use_tta: bool = Form(False, description="Enable 5-pass Test-Time Augmentation (TTA)"),
     colormap: str = Form("jet", description="Colormap for XAI saliency overlay (jet, turbo, inferno, viridis)"),
     _auth: Optional[str] = Depends(require_api_key),
-) -> JSONResponse:
+) -> dict:
     """Performs full Tri-Ensemble inference with multi-modal XAI overlays."""
-    payload = await _execute_scan_pipeline(file, use_tta=use_tta, colormap=colormap, include_visuals=True)
-    return JSONResponse(status_code=200, content=payload)
+    return await _execute_scan_pipeline(file, use_tta=use_tta, colormap=colormap, include_visuals=True)
 
 
-@app.post(
-    "/api/predict/batch",
+@api_router.post(
+    "/predict/batch",
+    response_model=BatchPredictResponse,
     summary="Batch predict and triage multiple MRI scans",
     description=(
         f"Upload up to {MAX_BATCH_FILES} brain MRI images (JPEG/PNG/DICOM). "
@@ -531,7 +549,7 @@ async def predict_batch(
     colormap: str = Form("jet", description="Colormap for XAI saliency overlay (jet, turbo, inferno, viridis)"),
     include_visuals: bool = Form(False, description="Include base64 XAI overlays for each scan"),
     _auth: Optional[str] = Depends(require_api_key),
-) -> JSONResponse:
+) -> dict:
     """Processes a batch of MRI scans and returns them ranked by clinical triage priority."""
     if not files:
         raise HTTPException(status_code=400, detail="At least one MRI scan file is required.")
@@ -588,21 +606,18 @@ async def predict_batch(
 
     batch_results.sort(key=_get_triage_sort_key)
 
-    return JSONResponse(
-        status_code=200,
-        content={
-            "batch_id": f"BATCH-{uuid.uuid4().hex[:10].upper()}",
-            "total_files": len(files),
-            "completed_count": completed_count,
-            "failed_count": failed_count,
-            "high_priority_count": high_priority_count,
-            "results": batch_results,
-        },
-    )
+    return {
+        "batch_id": f"BATCH-{uuid.uuid4().hex[:10].upper()}",
+        "total_files": len(files),
+        "completed_count": completed_count,
+        "failed_count": failed_count,
+        "high_priority_count": high_priority_count,
+        "results": batch_results,
+    }
 
 
-@app.post(
-    "/api/report",
+@api_router.post(
+    "/report",
     summary="Generate Clinical PDF Diagnostic Report",
     description="Upload an MRI image with patient details and receive a structured decision-support PDF report.",
     tags=["Reports"],
@@ -627,7 +642,7 @@ async def generate_report(
     logger.info(f"Processing report generation request: analysis_id={safe_aid or 'pending'}")
 
     img = await _read_upload_as_numpy(file)
-    diag_result = predict_tumor_logic(img, analysis_id=safe_aid)
+    diag_result = await asyncio.to_thread(predict_tumor_logic, img, analysis_id=safe_aid)
 
     if not diag_result.get("is_valid"):
         code = diag_result.get("code")
@@ -638,7 +653,8 @@ async def generate_report(
         )
 
     try:
-        pdf_path = generate_pdf_report(
+        pdf_path = await asyncio.to_thread(
+            generate_pdf_report,
             diag_result=diag_result,
             patient_id=safe_pid,
             patient_name=safe_pname,
@@ -695,8 +711,8 @@ async def generate_report(
     )
 
 
-@app.get(
-    "/api/reports/{analysis_id}",
+@api_router.get(
+    "/reports/{analysis_id}",
     summary="Retrieve Generated PDF Report",
     description="Securely fetches a previously generated PDF report using its traceable analysis ID.",
     tags=["Reports"],
@@ -735,8 +751,9 @@ def get_report_by_analysis_id(
     )
 
 
-@app.get(
-    "/api/provenance/{analysis_id}",
+@api_router.get(
+    "/provenance/{analysis_id}",
+    response_model=ProvenanceResponse,
     summary="Retrieve Analysis Provenance",
     description="Returns model architecture, weights digests, and pipeline configuration that produced the given analysis.",
     tags=["System"],
@@ -756,8 +773,9 @@ def get_analysis_provenance(
     return prov
 
 
-@app.get(
-    "/api/history",
+@api_router.get(
+    "/history",
+    response_model=HistoryResponse,
     summary="Patient Case History",
     description="Retrieves paginated scan history records from the audit database.",
     tags=["System"],
@@ -776,6 +794,10 @@ def get_patient_history(
         "offset": offset,
         "scans": records,
     }
+
+
+app.include_router(api_router, prefix="/api")
+app.include_router(api_router, prefix="/api/v1")
 
 
 # ------------------------------------------------------------------ #

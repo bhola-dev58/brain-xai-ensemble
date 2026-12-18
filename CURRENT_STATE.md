@@ -65,6 +65,12 @@ All listed features have been cross-verified against the active codebase and aut
 
 ## 2. Recently Completed Work
 
+- **API Versioning, Pydantic Schemas & Async Inference Offloading (2026-12-19)**:
+  - `src/schemas.py`: **NEW** — typed Pydantic v2 response models (`RootHealthResponse`, `HealthResponse`, `ModelsTelemetryResponse`, `PredictResponse`, `BatchPredictResponse`, `ProvenanceResponse`, `HistoryResponse`).
+  - `src/api.py`: mounted `api_router` under both `/api` (backward-compatible) and `/api/v1` with `response_model=...`, and offloaded CPU-bound `predict_tumor_logic` and `generate_pdf_report` via `asyncio.to_thread()`.
+  - `tests/test_api_v1_and_schemas.py`: **NEW** — 3 tests verifying `/api/v1` parity, OpenAPI typed components, and response payloads.
+  - Validation (2026-12-19): `./venv/bin/pytest tests/test_api_v1_and_schemas.py tests/test_api_security.py tests/test_batch_triage.py tests/test_prediction_traceability.py -q` → `40 passed in 12.78s`.
+
 - **Task 2.2 — Batch MRI Upload & Triage Queue (2026-12-19)**:
   - `src/api.py`: refactored single-scan inference into `_execute_scan_pipeline()` + `_serialize_prediction_payload()`, and added `POST /api/predict/batch` (`MAX_BATCH_FILES = 20`) with per-file error isolation and `_get_triage_sort_key()` clinical severity ranking.
   - `static/index.html` & `static/css/style.css`: enabled `multiple` file input, added PACS sidebar Batch Triage Queue section (`.triage-queue-list`, `.triage-progress-wrap`, `.triage-badge--*`) using strictly manual CSS without inline styles or icon borders.
