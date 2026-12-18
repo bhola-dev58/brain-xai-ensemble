@@ -65,6 +65,13 @@ All listed features have been cross-verified against the active codebase and aut
 
 ## 2. Recently Completed Work
 
+- **Non-MRI OOD Guard & Softmax Temperature Scaling (2026-12-19)**:
+  - `src/processor.py`: added `O(H*W)` vectorized `validate_mri_ood()` guard rejecting high-saturation color non-MRI uploads (and optional blank/uniform frames via `O(N)` `bincount` Shannon entropy).
+  - `src/config.py` & `src/inference.py`: added `ENSEMBLE_TEMPERATURE`, `O(C)` log-sum-exp `calibrate_probabilities()`, and `O(N)` vectorized `compute_ece()`; `predict_tumor_logic()` reports `calibrated`, `temperature`, and calibrated `confidence_metric`.
+  - `src/api.py` & `src/schemas.py`: enforced `validate_mri_ood()` before inference (`HTTP 422` + `ood_rejected` metric) and exposed `temperature` in `PredictResponse`.
+  - `tests/test_ood_and_calibration.py`: **NEW** — 8 tests verifying sample MRI acceptance, color/blank OOD rejection, HTTP `422` + `/metrics`, temperature smoothing, and ECE calculation.
+  - Validation (2026-12-19): `./venv/bin/flake8 src tests --count --select=E9,F63,F7,F82 --show-source --statistics` → `0`; `./venv/bin/pytest tests/ -q --cov=src --cov-fail-under=80` → `318 passed, 1 skipped in 92.05s` (`84.80%` total coverage).
+
 - **Prometheus `/metrics` Observability, CI Coverage Gate & Docker Smoke Check (2026-12-19)**:
   - `src/metrics.py`: **NEW** — thread-safe Prometheus 0.0.4 metrics registry using `bisect.bisect_left` (`O(log B)`) latency histogram buckets, HTTP/inference outcome counters, class prediction counters, cache hit/miss gauges, and `429` rate-limit rejection counter.
   - `src/api.py` & `src/security.py`: exposed public `GET /metrics` endpoint and wired HTTP/inference/rate-limit telemetry hooks.
@@ -130,27 +137,35 @@ All listed features have been cross-verified against the active codebase and aut
 > [!NOTE]
 > **Historical Record**: The test outcome below was verified on **2026-10-25 at 21:36 local time**. It documents the baseline health of the codebase at that checkpoint and must **not** be presented as real-time proof of subsequent or uncommitted code changes until targeted tests are executed.
 
-- **Verification Date**: 2026-12-19 01:29:00 (local)
-- **Command Executed**: `./venv/bin/pytest tests/ -q`
+- **Verification Date**: 2026-12-19 02:30:15 (local)
+- **Command Executed**: `./venv/bin/pytest tests/ -q --cov=src --cov-fail-under=80`
 - **Recorded Output**:
   ```text
-  ================== 300 passed, 1 skipped in 141.86s (0:02:21) ==================
+  ================== 318 passed, 1 skipped in 92.05s (0:01:32) ===================
   ```
-- **Recorded Pass Rate**: 100% (300/300 executed passed, 1 skipped; 83% total coverage).
+- **Recorded Pass Rate**: 100% (318/318 executed passed, 1 skipped; 84.80% total coverage).
 - **Verified Test Modules**:
   - `test_api_security.py` (17 tests)
+  - `test_api_v1_and_schemas.py` (3 tests)
   - `test_batch_triage.py` (5 tests)
+  - `test_cache_and_ratelimit.py` (5 tests)
+  - `test_database_edge_cases.py` (24 tests)
   - `test_deployment_config.py` (7 tests)
   - `test_dicom_and_api_edge_cases.py` (12 tests)
   - `test_dicom_study_series.py` (17 tests)
+  - `test_download_models.py` (2 tests)
   - `test_ensemble_and_uncertainty.py` (21 tests)
   - `test_explainability_and_segmentation.py` (24 tests)
-  - `test_full_stack.py` (1 test)
+  - `test_full_stack.py` (1 skipped)
+  - `test_health_and_monitor.py` (20 tests)
   - `test_inference.py` (15 tests)
   - `test_inference_edge_cases.py` (11 tests)
+  - `test_logger.py` (16 tests)
   - `test_logging_observability.py` (7 tests)
+  - `test_metrics_and_ci.py` (2 tests)
   - `test_model_failures.py` (10 tests)
   - `test_mri_input_validation.py` (24 tests)
+  - `test_ood_and_calibration.py` (8 tests)
   - `test_prediction_traceability.py` (15 tests)
   - `test_processor.py` (20 tests)
   - `test_processor_edge_cases.py` (18 tests)

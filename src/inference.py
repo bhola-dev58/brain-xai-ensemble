@@ -32,6 +32,7 @@ from src.config import (
     CONVNEXT_VOTE_WEIGHT,
     INCEPTION_VOTE_WEIGHT,
     DENSENET_VOTE_WEIGHT,
+    ENSEMBLE_TEMPERATURE,
     logger
 )
 from src.processor import create_segmentation, estimate_location, estimate_severity, extract_brain_region, extract_brain_region_bounds
@@ -602,6 +603,56 @@ def calculate_entropy(probs: np.ndarray) -> float:
     return round(norm_entropy, 4)
 
 
+def calibrate_probabilities(probs: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    """
+    Applies O(C) temperature scaling to a probability distribution using log-sum-exp stability.
+    When temperature == 1.0, returns normalized probabilities unchanged.
+    """
+    if temperature <= 0.0 or not np.isfinite(temperature):
+        raise ValueError(f"Temperature must be positive and finite, got {temperature}")
+
+    p = np.clip(np.asarray(probs, dtype=np.float64), 0.0, 1.0)
+    s = float(np.sum(p))
+    if s <= 0.0:
+        return np.full_like(p, 1.0 / max(1, p.size), dtype=np.float32)
+    p = p / s
+
+    if abs(temperature - 1.0) < 1e-6:
+        return p.astype(np.float32)
+
+    scaled_logits = np.log(np.clip(p, 1e-7, 1.0)) / float(temperature)
+    shifted = scaled_logits - float(np.max(scaled_logits))
+    exp_vals = np.exp(shifted)
+    calibrated = exp_vals / float(np.sum(exp_vals))
+    return calibrated.astype(np.float32)
+
+
+def compute_ece(probs_batch: np.ndarray, labels: np.ndarray, n_bins: int = 10) -> float:
+    """Computes Expected Calibration Error (ECE) in O(N) vectorized time."""
+    probs_arr = np.asarray(probs_batch, dtype=np.float64)
+    labels_arr = np.asarray(labels, dtype=np.int64)
+    if probs_arr.ndim != 2 or len(probs_arr) == 0 or len(probs_arr) != len(labels_arr):
+        return 0.0
+
+    confidences = np.max(probs_arr, axis=1)
+    predictions = np.argmax(probs_arr, axis=1)
+    accuracies = (predictions == labels_arr).astype(np.float64)
+
+    bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
+    bin_indices = np.clip(np.digitize(confidences, bin_edges[1:-1], right=True), 0, n_bins - 1)
+
+    ece = 0.0
+    n = float(len(confidences))
+    for b in range(n_bins):
+        mask = bin_indices == b
+        count = int(np.sum(mask))
+        if count > 0:
+            avg_conf = float(np.mean(confidences[mask]))
+            avg_acc = float(np.mean(accuracies[mask]))
+            ece += (count / n) * abs(avg_acc - avg_conf)
+    return round(float(ece), 6)
+
+
 def _validate_model_output(pred: Any, model_name: str) -> Optional[np.ndarray]:
     """
     Validates and normalizes an individual model prediction vector.
@@ -930,6 +981,18 @@ def predict_tumor_logic(
         if s_sum > 0:
             avg_pred = avg_pred / s_sum
 
+        try:
+            temperature = float(os.getenv("ENSEMBLE_TEMPERATURE", str(ENSEMBLE_TEMPERATURE)))
+        except ValueError:
+            temperature = ENSEMBLE_TEMPERATURE
+        is_calibrated = bool(
+            abs(temperature - 1.0) >= 1e-6 and temperature > 0.0 and np.isfinite(temperature)
+        )
+        if is_calibrated:
+            avg_pred = calibrate_probabilities(avg_pred, temperature)
+        else:
+            temperature = 1.0
+
         class_idx = int(np.argmax(avg_pred))
         class_name = CLASSES[class_idx]
         confidence = float(np.max(avg_pred)) * 100.0
@@ -1045,7 +1108,13 @@ def predict_tumor_logic(
             "heatmap_pp_raw": heatmap_pp_raw,
             "class_name": class_name,
             "confidence": confidence,
-            "confidence_metric": "Ensemble Softmax Probability (Uncalibrated)",
+            "confidence_metric": (
+                f"Temperature-Calibrated Ensemble Softmax (T={temperature:.2f})"
+                if is_calibrated else
+                "Ensemble Softmax Probability (Uncalibrated)"
+            ),
+            "calibrated": is_calibrated,
+            "temperature": temperature,
             "uncertainty": uncertainty,
             "uncertainty_metric": "Normalized Shannon Entropy of Softmax Distribution",
             "is_tumor": is_tumor,

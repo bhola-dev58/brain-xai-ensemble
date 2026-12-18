@@ -57,6 +57,7 @@ class PredictResponse(BaseModel):
     filename: Optional[str] = None
     cache_hit: bool = False
     calibrated: bool = False
+    temperature: float = 1.0
     gradcam_overlay_b64: Optional[str] = None
     gradcam_pp_overlay_b64: Optional[str] = None
     segmentation_b64: Optional[str] = None

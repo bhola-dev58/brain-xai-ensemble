@@ -1,4 +1,5 @@
-from typing import Tuple, Union
+import os
+from typing import Any, Dict, Optional, Tuple, Union
 import cv2
 import numpy as np
 from src.config import (
@@ -402,4 +403,54 @@ def estimate_severity(
         return "Low", COLOR_SEVERITY_LOW
     else:
         return "Uncertain", COLOR_SEVERITY_UNCERTAIN
+
+
+def validate_mri_ood(
+    img: np.ndarray,
+    check_uniform: Optional[bool] = None,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """
+    Lightweight O(H*W) vectorized out-of-distribution (OOD) guard for MRI inputs.
+
+    Rejects natural color photos (high RGB channel spread / chromatic saturation)
+    and optionally blank/uniform frames via O(N) bincount Shannon entropy.
+    """
+    if img is None or not isinstance(img, np.ndarray) or img.size == 0 or img.ndim < 2:
+        return False, "Invalid or empty image array.", {}
+
+    metrics: Dict[str, Any] = {}
+    if img.ndim == 3 and img.shape[2] >= 3:
+        rgb = img[:, :, :3].astype(np.int16)
+        spread = rgb.max(axis=2) - rgb.min(axis=2)
+        mean_spread = float(spread.mean())
+        saturated_frac = float((spread > 30).mean())
+        metrics["mean_channel_spread"] = round(mean_spread, 3)
+        metrics["saturated_fraction"] = round(saturated_frac, 4)
+        if mean_spread > 18.0 or saturated_frac > 0.15:
+            return (
+                False,
+                "Uploaded image appears to be a color non-MRI photo (high chromatic saturation). "
+                "Please upload a grayscale brain MRI scan.",
+                metrics,
+            )
+        gray = rgb[:, :, 0].clip(0, 255).astype(np.uint8)
+    else:
+        gray = np.clip(img.squeeze(), 0, 255).astype(np.uint8)
+
+    if check_uniform is None:
+        check_uniform = os.getenv("OOD_REJECT_BLANK", "false").lower() in ("1", "true", "yes")
+
+    if check_uniform:
+        counts = np.bincount(gray.ravel(), minlength=256)
+        probs = counts[counts > 0].astype(np.float64) / float(gray.size)
+        entropy = float(-np.sum(probs * np.log2(probs)))
+        metrics["intensity_entropy"] = round(entropy, 4)
+        if entropy < 0.25:
+            return (
+                False,
+                "Uploaded image lacks anatomical MRI contrast (uniform or blank frame).",
+                metrics,
+            )
+
+    return True, "OK", metrics
 

@@ -33,6 +33,7 @@ from PIL import Image
 
 from src.cache import inference_cache, is_cache_enabled, make_cache_key
 from src.metrics import metrics_registry
+from src.processor import validate_mri_ood
 from src.schemas import (
     BatchPredictResponse,
     HealthResponse,
@@ -432,6 +433,8 @@ def _serialize_prediction_payload(
         "class_name": result["class_name"],
         "confidence": round(result["confidence"], 2),
         "confidence_metric": result.get("confidence_metric", "Ensemble Softmax Probability (Uncalibrated)"),
+        "calibrated": bool(result.get("calibrated", False)),
+        "temperature": float(result.get("temperature", 1.0)),
         "uncertainty_entropy": round(result.get("uncertainty", 0.0), 2),
         "uncertainty_metric": result.get("uncertainty_metric", "Normalized Shannon Entropy of Softmax Distribution"),
         "is_tumor": result["is_tumor"],
@@ -488,6 +491,14 @@ async def _execute_scan_pipeline(
             return cached
 
     img = _decode_validated_image(contents, detected_format)
+
+    if os.getenv("OOD_GUARD_ENABLED", "true").lower() in ("1", "true", "yes"):
+        is_mri, ood_reason, ood_metrics = validate_mri_ood(img)
+        if not is_mri:
+            logger.warning(f"OOD non-MRI upload rejected ({safe_name}): {ood_metrics}")
+            metrics_registry.record_inference_outcome("ood_rejected")
+            raise HTTPException(status_code=422, detail=ood_reason)
+
     # Offload CPU-bound Tri-Ensemble & Grad-CAM inference so the async event loop stays responsive
     result = await asyncio.to_thread(predict_tumor_logic, img, use_tta=use_tta, colormap=colormap)
 

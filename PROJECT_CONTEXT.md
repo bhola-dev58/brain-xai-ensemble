@@ -46,15 +46,19 @@ Brain_Tumor_Project/
 │   └── evaluate_segmentation.py# Segmentation metric benchmarks (Dice, IoU)
 ├── src/
 │   ├── __init__.py
-│   ├── api.py                  # FastAPI application routes, middleware, request handling
+│   ├── api.py                  # FastAPI /api & /api/v1 routes, async inference, middleware
+│   ├── cache.py                # O(1) SHA-256 OrderedDict LRU inference cache
 │   ├── config.py               # Central environment paths, ensemble weights, thresholds
 │   ├── database.py             # SQLite data access layer for patient cases & scan records
 │   ├── dicom_reader.py         # DICOM header parsing, windowing, and slice extraction
-│   ├── inference.py            # Model loading, Tri-Ensemble soft voting, Grad-CAM/++ calculation
+│   ├── inference.py            # Model loading, Tri-Ensemble, calibration, Grad-CAM/++
 │   ├── logger.py               # Structured contextual logging with request IDs
-│   ├── processor.py            # Skull-stripping, brain crop bounds, segmentation, severity
+│   ├── metrics.py              # Prometheus 0.0.4 metrics registry (/metrics)
+│   ├── monitor.py              # Health monitor engine (backoff & telemetry)
+│   ├── processor.py            # Skull-stripping, OOD guard, segmentation, severity
 │   ├── report_generator.py     # ReportLab PDF synthesis routines
-│   └── security.py             # File upload sanitization, path traversal defenses, API keys
+│   ├── schemas.py              # Pydantic v2 OpenAPI response models
+│   └── security.py             # Upload sanitization, sliding-window rate limiter, API keys
 ├── static/
 │   ├── index.html              # PACS single-page workstation structure
 │   ├── css/
@@ -77,7 +81,8 @@ All endpoints are hosted on `http://localhost:8000`:
 
 | Method | Endpoint | Description | Auth / Security |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/health` | Liveness probe and model readiness status | Public |
+| `GET` | `/metrics` | Prometheus 0.0.4 latency, cache, inference, and rate-limit metrics | Public |
+| `GET` | `/api/health` | Liveness probe and model readiness status (also `/api/v1/health`) | Public |
 | `GET` | `/api/models` | Active model telemetry and ensemble weights | Public |
 | `POST` | `/api/predict` | MRI upload → ensemble classification, Grad-CAM, segmentation | Validated upload |
 | `POST` | `/api/predict/batch` | Multi-MRI upload (up to 20 files) → severity-sorted triage queue | Validated upload |
