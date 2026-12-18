@@ -64,7 +64,6 @@ class TestBatchPredictEndpoint:
     """Backend tests for POST /api/predict/batch."""
 
     def test_batch_triage_sorts_by_severity_and_confidence(self):
-        png = _make_png_bytes()
         mock_outputs = [
             _mock_result("No Tumor", 98.1, False, "Normal", "AID-CLEAR"),
             _mock_result("Meningioma Tumor", 84.0, True, "Moderate", "AID-MOD"),
@@ -77,10 +76,10 @@ class TestBatchPredictEndpoint:
             res = client.post(
                 "/api/predict/batch",
                 files=[
-                    ("files", ("clear.png", png, "image/png")),
-                    ("files", ("moderate.png", png, "image/png")),
-                    ("files", ("high.png", png, "image/png")),
-                    ("files", ("low.png", png, "image/png")),
+                    ("files", ("clear.png", _make_png_bytes((100, 100, 100)), "image/png")),
+                    ("files", ("moderate.png", _make_png_bytes((110, 110, 110)), "image/png")),
+                    ("files", ("high.png", _make_png_bytes((120, 120, 120)), "image/png")),
+                    ("files", ("low.png", _make_png_bytes((130, 130, 130)), "image/png")),
                 ],
                 data={"use_tta": "false", "colormap": "jet"},
             )

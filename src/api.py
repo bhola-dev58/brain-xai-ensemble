@@ -31,6 +31,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from PIL import Image
 
+from src.cache import inference_cache, is_cache_enabled, make_cache_key
 from src.schemas import (
     BatchPredictResponse,
     HealthResponse,
@@ -74,6 +75,7 @@ from src.security import (
     sanitize_patient_metadata,
     validate_analysis_id,
     require_api_key,
+    require_rate_limit,
 )
 
 # ------------------------------------------------------------------ #
@@ -231,19 +233,8 @@ def _ndarray_to_base64(img: np.ndarray) -> str:
     return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
 
-async def _read_upload_as_numpy(file: UploadFile) -> np.ndarray:
-    """
-    Safely reads and decodes an uploaded medical scan file.
-    Enforces maximum size bounds, magic byte checks, format validation,
-    and dimension limits to prevent DoS and memory exhaustion.
-    """
-    # 1. Enforce size limits and non-empty file
-    contents = await validate_and_read_upload(file)
-
-    # 2. Inspect magic bytes / file signature
-    detected_format = validate_image_content(contents)
-
-    # 3. Decode based on format
+def _decode_validated_image(contents: bytes, detected_format: str) -> np.ndarray:
+    """Decodes validated image/DICOM bytes into a bounded (H, W, 3) uint8 RGB array."""
     if detected_format == "DICOM":
         try:
             import pydicom
@@ -274,14 +265,12 @@ async def _read_upload_as_numpy(file: UploadFile) -> np.ndarray:
             )
         img = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
 
-    # 4. Check for non-finite pixel values
     if not np.all(np.isfinite(img)):
         raise HTTPException(
             status_code=422,
             detail="Uploaded image contains non-finite (NaN or Inf) pixel values.",
         )
 
-    # 5. Standardize channel dimensionality to (H, W, 3)
     if img.ndim == 2:
         img = np.stack([img, img, img], axis=-1)
     elif img.ndim == 3 and img.shape[2] == 1:
@@ -294,10 +283,19 @@ async def _read_upload_as_numpy(file: UploadFile) -> np.ndarray:
             detail=f"Unsupported image channel count: {img.shape}. Expected 2D or 3-channel RGB image.",
         )
 
-    # 6. Enforce image dimension safety bounds
     validate_image_dimensions(height=img.shape[0], width=img.shape[1])
-
     return img
+
+
+async def _read_upload_as_numpy(file: UploadFile) -> np.ndarray:
+    """
+    Safely reads and decodes an uploaded medical scan file.
+    Enforces maximum size bounds, magic byte checks, format validation,
+    and dimension limits to prevent DoS and memory exhaustion.
+    """
+    contents = await validate_and_read_upload(file)
+    detected_format = validate_image_content(contents)
+    return _decode_validated_image(contents, detected_format)
 
 
 # ------------------------------------------------------------------ #
@@ -451,11 +449,25 @@ async def _execute_scan_pipeline(
     colormap: str,
     include_visuals: bool = True,
 ) -> dict:
-    """Validates, infers, logs, and serializes one uploaded MRI scan."""
+    """Validates, checks SHA-256 LRU cache, infers, logs, and serializes one MRI scan."""
+    t0 = time.perf_counter()
     safe_name = sanitize_filename(file.filename)
     logger.info(f"Processing prediction request: tta_enabled={use_tta} colormap={colormap}")
 
-    img = await _read_upload_as_numpy(file)
+    contents = await validate_and_read_upload(file)
+    detected_format = validate_image_content(contents)
+
+    cache_key = None
+    if is_cache_enabled():
+        cache_key = make_cache_key(contents, use_tta=use_tta, colormap=colormap, include_visuals=include_visuals)
+        cached = inference_cache.get(cache_key)
+        if cached is not None:
+            cached["cache_hit"] = True
+            cached["filename"] = safe_name
+            cached["inference_time_seconds"] = round(time.perf_counter() - t0, 4)
+            return cached
+
+    img = _decode_validated_image(contents, detected_format)
     # Offload CPU-bound Tri-Ensemble & Grad-CAM inference so the async event loop stays responsive
     result = await asyncio.to_thread(predict_tumor_logic, img, use_tta=use_tta, colormap=colormap)
 
@@ -506,6 +518,9 @@ async def _execute_scan_pipeline(
 
     payload = _serialize_prediction_payload(result, colormap=colormap, include_visuals=include_visuals)
     payload["filename"] = safe_name
+    payload["cache_hit"] = False
+    if cache_key is not None:
+        inference_cache.put(cache_key, payload)
     return payload
 
 
@@ -528,6 +543,7 @@ async def predict(
     use_tta: bool = Form(False, description="Enable 5-pass Test-Time Augmentation (TTA)"),
     colormap: str = Form("jet", description="Colormap for XAI saliency overlay (jet, turbo, inferno, viridis)"),
     _auth: Optional[str] = Depends(require_api_key),
+    _rate: None = Depends(require_rate_limit),
 ) -> dict:
     """Performs full Tri-Ensemble inference with multi-modal XAI overlays."""
     return await _execute_scan_pipeline(file, use_tta=use_tta, colormap=colormap, include_visuals=True)
@@ -549,6 +565,7 @@ async def predict_batch(
     colormap: str = Form("jet", description="Colormap for XAI saliency overlay (jet, turbo, inferno, viridis)"),
     include_visuals: bool = Form(False, description="Include base64 XAI overlays for each scan"),
     _auth: Optional[str] = Depends(require_api_key),
+    _rate: None = Depends(require_rate_limit),
 ) -> dict:
     """Processes a batch of MRI scans and returns them ranked by clinical triage priority."""
     if not files:
@@ -630,6 +647,7 @@ async def generate_report(
     patient_gender: str = Form("Unspecified"),
     analysis_id: Optional[str] = Form(None),
     _auth: Optional[str] = Depends(require_api_key),
+    _rate: None = Depends(require_rate_limit),
 ):
     """Generates and streams a structured decision-support PDF report."""
     # Sanitize inputs

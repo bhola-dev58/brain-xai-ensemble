@@ -10,11 +10,15 @@ Responsibilities:
   - Provide constant-time API key authentication for sensitive medical endpoints when configured.
 """
 
+from collections import defaultdict, deque
 import io
+import math
 import os
 import re
 import secrets
-from typing import Optional, Tuple
+import threading
+import time
+from typing import Deque, Dict, Optional, Tuple
 from fastapi import HTTPException, Security, Request
 from fastapi.security import APIKeyHeader
 from PIL import Image
@@ -288,3 +292,91 @@ def require_api_key(
         )
 
     return provided_key
+
+
+# ── Sliding-Window Rate Limiting (O(1) Amortized via deque) ───────────────────
+class SlidingWindowRateLimiter:
+    """
+    Thread-safe sliding-window rate limiter backed by per-client monotonic deques.
+    Expired timestamps are evicted from the left in O(1) amortized time.
+    """
+
+    def __init__(self, max_clients: int = 2048) -> None:
+        self._buckets: Dict[str, Deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+        self._max_clients = max(64, max_clients)
+        self._checks = 0
+
+    def allow(self, client_key: str, max_requests: int, window_seconds: float) -> Tuple[bool, int, int]:
+        """
+        Checks and records a request for `client_key`.
+
+        Returns:
+            (allowed, remaining, retry_after_seconds)
+        """
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            self._checks += 1
+            if self._checks % 256 == 0 or len(self._buckets) > self._max_clients:
+                self._sweep_expired(cutoff)
+
+            dq = self._buckets[client_key]
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+
+            if len(dq) >= max_requests:
+                retry_after = max(1, int(math.ceil(dq[0] + window_seconds - now)))
+                return False, 0, retry_after
+
+            dq.append(now)
+            remaining = max(0, max_requests - len(dq))
+            return True, remaining, 0
+
+    def _sweep_expired(self, cutoff: float) -> None:
+        stale_keys = []
+        for k, dq in self._buckets.items():
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                stale_keys.append(k)
+        for k in stale_keys:
+            del self._buckets[k]
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+            self._checks = 0
+
+
+rate_limiter = SlidingWindowRateLimiter()
+
+
+def require_rate_limit(request: Request) -> None:
+    """
+    FastAPI dependency enforcing sliding-window rate limits when enabled.
+    Configurable via RATE_LIMIT_ENABLED, RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW_SEC.
+    """
+    enabled = os.getenv("RATE_LIMIT_ENABLED", "true").lower() in ("1", "true", "yes")
+    if not enabled:
+        return
+
+    max_requests = max(1, int(os.getenv("RATE_LIMIT_REQUESTS", "60")))
+    window_sec = max(1.0, float(os.getenv("RATE_LIMIT_WINDOW_SEC", "60")))
+
+    api_key = request.headers.get("X-API-Key")
+    client_host = request.client.host if request.client else "unknown"
+    client_key = f"key:{api_key[:16]}" if api_key else f"ip:{client_host}"
+
+    allowed, remaining, retry_after = rate_limiter.allow(client_key, max_requests, window_sec)
+    if not allowed:
+        logger.warning(f"Rate limit exceeded for {client_key} on {request.url.path}")
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded ({max_requests} requests per {int(window_sec)}s). Retry in {retry_after}s.",
+            headers={
+                "Retry-After": str(retry_after),
+                "X-RateLimit-Limit": str(max_requests),
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )

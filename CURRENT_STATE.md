@@ -65,6 +65,13 @@ All listed features have been cross-verified against the active codebase and aut
 
 ## 2. Recently Completed Work
 
+- **Content-Addressable SHA-256 LRU Cache & Sliding-Window Rate Limiting (2026-12-19)**:
+  - `src/cache.py`: **NEW** — thread-safe `O(1)` `InferenceLRUCache` backed by `collections.OrderedDict` with TTL expiration and SHA-256 payload keys (`make_cache_key`).
+  - `src/security.py`: added `O(1)` amortized `SlidingWindowRateLimiter` using monotonic `collections.deque` buckets and periodic stale-bucket sweeping, plus `require_rate_limit()` dependency returning HTTP `429` with `Retry-After` & `X-RateLimit-*` headers.
+  - `src/api.py`: integrated cache lookup/storage in `_execute_scan_pipeline()` and rate limiting on `/predict`, `/predict/batch`, and `/report`.
+  - `tests/conftest.py` & `tests/test_cache_and_ratelimit.py`: **NEW** — autouse isolation fixture + 5 unit/API tests covering LRU eviction, TTL, SHA-256 cache hits, and `429` enforcement.
+  - Validation (2026-12-19): `./venv/bin/pytest tests/test_cache_and_ratelimit.py tests/test_batch_triage.py tests/test_api_v1_and_schemas.py tests/test_api_security.py -q` → `30 passed in 11.37s`.
+
 - **API Versioning, Pydantic Schemas & Async Inference Offloading (2026-12-19)**:
   - `src/schemas.py`: **NEW** — typed Pydantic v2 response models (`RootHealthResponse`, `HealthResponse`, `ModelsTelemetryResponse`, `PredictResponse`, `BatchPredictResponse`, `ProvenanceResponse`, `HistoryResponse`).
   - `src/api.py`: mounted `api_router` under both `/api` (backward-compatible) and `/api/v1` with `response_model=...`, and offloaded CPU-bound `predict_tumor_logic` and `generate_pdf_report` via `asyncio.to_thread()`.
