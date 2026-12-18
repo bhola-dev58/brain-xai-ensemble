@@ -1,6 +1,6 @@
 # BrainTumorXAI — Current State Checkpoint
 
-**Last Updated**: 2026-11-07  
+**Last Updated**: 2026-12-19  
 **Current Branch**: `main`  
 **Overall Status**: Stable / Operational / Production-Ready Local Workstation & One-Command Docker  
 
@@ -61,6 +61,12 @@ All listed features have been cross-verified against the active codebase and aut
 
 ## 2. Recently Completed Work
 
+- **Frontend Saliency Gradient, Probability Mapping & History MRN Fixes (2026-12-19)**:
+  - `static/js/app.js`: added `getClassProb()` resolver in `renderProbabilities()` to match both full API keys (`Glioma Tumor`, `Meningioma Tumor`, `Pituitary Tumor`, `No Tumor`) and short aliases, eliminating `0.00%` probability bar mismatches.
+  - `static/js/app.js` & `static/index.html`: changed default ROI cutoff from `Top 30%` (`min="10" max="60"`) to `Top 70%` (`min="10" max="95"`, aligned with `GRADCAM_CLEAN_THRESHOLD = 0.30`) and added a smooth alpha ramp in `blendHeatmapToCanvas()` so Grad-CAM/Grad-CAM++ render full thermal gradients rather than flat red blobs.
+  - `static/js/app.js`: updated `appendHistoryRow()` to use `#rep-patient-id` or `data.analysis_id` (HTML-escaped) instead of a random generated MRN.
+  - Validation (2026-12-19): `node --check static/js/app.js` → `JS_SYNTAX_OK`; `./venv/bin/pytest tests/ -q` → `295 passed, 1 skipped in 98.70s` (83% coverage; `test_full_stack.py` skipped when server is not running).
+
 - **CI Regression Fix (2026-11-06)**:
   - Root cause from Actions job `127958931599`: `tests/test_prediction_traceability.py::TestModelAndPipelineProvenance::test_model_provenance_sanitizes_internal_file_paths` failed because missing artifact placeholder `"N/A"` contains `/`.
   - `src/inference.py`: updated missing provenance artifact fallback from `"N/A"` to `"UNKNOWN"` for ConvNeXt, Inception, and DenseNet entries to preserve path-sanitization invariant.
@@ -93,11 +99,11 @@ All listed features have been cross-verified against the active codebase and aut
 > [!NOTE]
 > **Historical Record**: The test outcome below was verified on **2026-10-25 at 21:36 local time**. It documents the baseline health of the codebase at that checkpoint and must **not** be presented as real-time proof of subsequent or uncommitted code changes until targeted tests are executed.
 
-- **Verification Date**: 2026-11-07 15:34:23 (local)
+- **Verification Date**: 2026-12-19 01:20:29 (local)
 - **Command Executed**: `./venv/bin/pytest tests/ -q`
 - **Recorded Output**:
   ```text
-  ======================= 295 passed, 1 skipped in 42.76s ========================
+  ================== 295 passed, 1 skipped in 98.70s (0:01:38) ===================
   ```
 - **Recorded Pass Rate**: 100% (295/295 passed, 1 skipped).
 - **Verified Test Modules**:

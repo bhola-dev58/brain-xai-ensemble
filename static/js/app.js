@@ -33,8 +33,8 @@ document.addEventListener('DOMContentLoaded', () => {
     /** @type {string} Active XAI Colormap preset (jet, turbo, inferno, viridis) */
     selectedColormap: 'jet',
 
-    /** @type {number} Saliency ROI Cutoff percentage (10 - 60) */
-    saliencyCutoff: 30,
+    /** @type {number} Saliency ROI Cutoff percentage (10 - 95) */
+    saliencyCutoff: 70,
   };
 
 
@@ -764,35 +764,41 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  /**
+   * Resolves a class probability from API breakdown across full and short key names.
+   * @param {Object} breakdown
+   * @param {string[]} keys
+   * @returns {number}
+   */
+  function getClassProb(breakdown, keys) {
+    for (const key of keys) {
+      const val = breakdown[key];
+      if (typeof val === 'number' && Number.isFinite(val)) return val;
+    }
+    return 0;
+  }
+
   /** Updates probability distribution bars across tabs 1 & 2 */
   function renderProbabilities(data) {
     const breakdown = data.prediction_breakdown || {};
 
     const classMap = [
-      { label: 'Glioma',      prob: dom.probGlioma,     fill: dom.fillGlioma     },
-      { label: 'Meningioma',  prob: dom.probMeningioma, fill: dom.fillMeningioma  },
-      { label: 'Pituitary',   prob: dom.probPituitary,  fill: dom.fillPituitary   },
-      { label: 'No Tumor',    prob: dom.probNoTumor,    fill: dom.fillNoTumor     },
+      { keys: ['Glioma Tumor', 'Glioma'],         prob: dom.probGlioma,     fill: dom.fillGlioma,     cardProb: dom.metricConfidence,   cardBar: dom.barConfidence     },
+      { keys: ['Meningioma Tumor', 'Meningioma'], prob: dom.probMeningioma, fill: dom.fillMeningioma, cardProb: dom.probMeningiomaCard, cardBar: dom.barMeningiomaCard },
+      { keys: ['Pituitary Tumor', 'Pituitary'],   prob: dom.probPituitary,  fill: dom.fillPituitary,  cardProb: dom.probPituitaryCard,  cardBar: dom.barPituitaryCard  },
+      { keys: ['No Tumor', 'Healthy'],            prob: dom.probNoTumor,    fill: dom.fillNoTumor,    cardProb: dom.probNoTumorCard,    cardBar: dom.barNoTumorCard    },
     ];
 
-    classMap.forEach(({ label, prob, fill }) => {
-      const pct = breakdown[label] || 0;
-      if (prob) prob.textContent = `${pct.toFixed(2)}%`;
-      if (fill) fill.style.width = `${pct}%`;
+    classMap.forEach(({ keys, prob, fill, cardProb, cardBar }) => {
+      const pct = Math.max(0, Math.min(100, getClassProb(breakdown, keys)));
+      const label = `${pct.toFixed(2)}%`;
+      const width = `${pct}%`;
+
+      if (prob) prob.textContent = label;
+      if (fill) fill.style.width = width;
+      if (cardProb) cardProb.textContent = label;
+      if (cardBar) cardBar.style.width = width;
     });
-
-    // Update Tab 1 cards
-    if (dom.metricConfidence) dom.metricConfidence.textContent = `${(breakdown['Glioma'] || 0).toFixed(2)}%`;
-    if (dom.barConfidence) dom.barConfidence.style.width = `${breakdown['Glioma'] || 0}%`;
-
-    if (dom.probMeningiomaCard) dom.probMeningiomaCard.textContent = `${(breakdown['Meningioma'] || 0).toFixed(2)}%`;
-    if (dom.barMeningiomaCard) dom.barMeningiomaCard.style.width = `${breakdown['Meningioma'] || 0}%`;
-
-    if (dom.probPituitaryCard) dom.probPituitaryCard.textContent = `${(breakdown['Pituitary'] || 0).toFixed(2)}%`;
-    if (dom.barPituitaryCard) dom.barPituitaryCard.style.width = `${breakdown['Pituitary'] || 0}%`;
-
-    if (dom.probNoTumorCard) dom.probNoTumorCard.textContent = `${(breakdown['No Tumor'] || 0).toFixed(2)}%`;
-    if (dom.barNoTumorCard) dom.barNoTumorCard.style.width = `${breakdown['No Tumor'] || 0}%`;
   }
 
   /** Prepends a new row to the case history table. */
@@ -800,13 +806,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!dom.historyTbody) return;
 
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const mrn  = `PT-${Math.floor(1000 + Math.random() * 9000)}`;
+    const mrn  = (dom.repPatientId?.value || '').trim() || data.analysis_id || 'PT-UNSPECIFIED';
     const pillClass = data.is_tumor ? 'status--tumor' : 'status--healthy';
 
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td>${time}</td>
-      <td>${mrn}</td>
+      <td>${escapeHtml(mrn)}</td>
       <td><strong>${escapeHtml(data.class_name)}</strong></td>
       <td><strong class="val--orange">${data.confidence.toFixed(2)}%</strong></td>
       <td>${data.uncertainty_entropy.toFixed(2)}%</td>
@@ -1038,8 +1044,9 @@ document.addEventListener('DOMContentLoaded', () => {
       outPx[i]     = lut[lutIdx];
       outPx[i + 1] = lut[lutIdx + 1];
       outPx[i + 2] = lut[lutIdx + 2];
-      // Soft alpha blend so underlying anatomy is visible through the overlay
-      outPx[i + 3] = Math.min(235, Math.round(95 + (v / 255) * 140));
+      // Smooth alpha ramp from threshold edge to peak activation
+      const norm = (v - threshold) / Math.max(1, 255 - threshold);
+      outPx[i + 3] = Math.round(35 + norm * 185);
     }
 
     ctxOut.putImageData(outImgData, 0, 0);
@@ -1088,7 +1095,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const cm = state.selectedColormap || 'jet';
     const lut = COLORMAP_LUTS[cm] || COLORMAP_LUTS.jet;
-    const cutoff = state.saliencyCutoff != null ? state.saliencyCutoff : 30;
+    const cutoff = state.saliencyCutoff != null ? state.saliencyCutoff : 70;
     const threshold = Math.round(255 * (1 - (cutoff / 100)));
 
     if (cachedHmImg && dom.imgGradcam) {
@@ -1136,10 +1143,10 @@ document.addEventListener('DOMContentLoaded', () => {
     if (dom.selectColormap) dom.selectColormap.value = 'jet';
     state.selectedColormap = 'jet';
     if (dom.sliderSaliency) {
-      dom.sliderSaliency.value = 30;
-      if (dom.valSaliency) dom.valSaliency.textContent = 'Top 30%';
+      dom.sliderSaliency.value = 70;
+      if (dom.valSaliency) dom.valSaliency.textContent = 'Top 70%';
     }
-    state.saliencyCutoff = 30;
+    state.saliencyCutoff = 70;
     updateColormapBadges('jet');
     recolorSaliencyOverlays();
 
