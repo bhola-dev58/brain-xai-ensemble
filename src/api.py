@@ -28,10 +28,11 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, UploadFile, Depends, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, PlainTextResponse
 from PIL import Image
 
 from src.cache import inference_cache, is_cache_enabled, make_cache_key
+from src.metrics import metrics_registry
 from src.schemas import (
     BatchPredictResponse,
     HealthResponse,
@@ -176,14 +177,18 @@ async def request_logging_middleware(request: Request, call_next):
 
     try:
         response: Response = await call_next(request)
-        elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+        elapsed_s = time.perf_counter() - start_time
+        elapsed_ms = elapsed_s * 1000.0
         response.headers["X-Request-ID"] = req_id
+        metrics_registry.record_http(method, path, response.status_code, elapsed_s)
         logger.info(
             f"{method} {path} status={response.status_code} duration={elapsed_ms:.2f}ms"
         )
         return response
     except Exception as unhandled_err:
-        elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+        elapsed_s = time.perf_counter() - start_time
+        elapsed_ms = elapsed_s * 1000.0
+        metrics_registry.record_http(method, path, 500, elapsed_s)
         logger.error(
             f"{method} {path} status=500 duration={elapsed_ms:.2f}ms error={unhandled_err}",
             exc_info=True
@@ -301,6 +306,20 @@ async def _read_upload_as_numpy(file: UploadFile) -> np.ndarray:
 # ------------------------------------------------------------------ #
 # Public Endpoints (Liveness and Telemetry)
 # ------------------------------------------------------------------ #
+@app.get(
+    "/metrics",
+    summary="Prometheus Metrics Endpoint",
+    description="Exposes HTTP latency histograms, inference counts, cache hits/misses, and 429 rejections in Prometheus format.",
+    tags=["System"],
+)
+def prometheus_metrics() -> PlainTextResponse:
+    """Prometheus 0.0.4 metrics exposition endpoint."""
+    return PlainTextResponse(
+        content=metrics_registry.render_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
 @app.get(
     "/health",
     response_model=RootHealthResponse,
@@ -465,6 +484,7 @@ async def _execute_scan_pipeline(
             cached["cache_hit"] = True
             cached["filename"] = safe_name
             cached["inference_time_seconds"] = round(time.perf_counter() - t0, 4)
+            metrics_registry.record_inference_outcome("cache_hit", cached.get("class_name", ""))
             return cached
 
     img = _decode_validated_image(contents, detected_format)
@@ -494,6 +514,7 @@ async def _execute_scan_pipeline(
             logger.warning(f"Could not record failed scan in database: {db_err}")
 
         status_code = 503 if code == "MODELS_UNAVAILABLE" else 400
+        metrics_registry.record_inference_outcome("failed")
         raise HTTPException(status_code=status_code, detail=result.get("error", "Inference failed."))
 
     try:
@@ -519,6 +540,7 @@ async def _execute_scan_pipeline(
     payload = _serialize_prediction_payload(result, colormap=colormap, include_visuals=include_visuals)
     payload["filename"] = safe_name
     payload["cache_hit"] = False
+    metrics_registry.record_inference_outcome("completed", result.get("class_name", ""))
     if cache_key is not None:
         inference_cache.put(cache_key, payload)
     return payload

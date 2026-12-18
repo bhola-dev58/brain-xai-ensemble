@@ -370,6 +370,8 @@ def require_rate_limit(request: Request) -> None:
 
     allowed, remaining, retry_after = rate_limiter.allow(client_key, max_requests, window_sec)
     if not allowed:
+        from src.metrics import metrics_registry
+        metrics_registry.record_rate_limit_rejection()
         logger.warning(f"Rate limit exceeded for {client_key} on {request.url.path}")
         raise HTTPException(
             status_code=429,

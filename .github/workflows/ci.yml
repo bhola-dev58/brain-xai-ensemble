@@ -59,6 +59,7 @@ jobs:
             --cov=src \
             --cov-report=term-missing \
             --cov-report=xml:coverage.xml \
+            --cov-fail-under=80 \
             --ignore=tests/test_inference.py \
             --ignore=tests/test_full_stack.py
 
@@ -102,3 +103,34 @@ jobs:
         run: |
           pip install -r requirements-dev.txt
           pip-audit -r requirements-dev.txt --desc --progress-spinner off || true
+
+  # ─────────────────────────────────────────────────────────────────
+  # Job 3: Docker Build & /health Container Smoke Test
+  # ─────────────────────────────────────────────────────────────────
+  docker-smoke-test:
+    name: Docker Build & Container Smoke Test
+    runs-on: ubuntu-latest
+    needs: quality-and-tests
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build CPU Docker image
+        run: docker build -t brain-tumor-xai:ci .
+
+      - name: Start container and verify /health endpoint
+        run: |
+          docker run -d --name btxai-smoke -p 8000:8000 \
+            -e ENABLE_API_DOCS=false \
+            brain-tumor-xai:ci
+          trap 'docker logs btxai-smoke || true; docker rm -f btxai-smoke || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health | grep -q '"liveness":true'; then
+              echo "Container healthcheck passed on attempt $i"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Container /health check timed out"
+          exit 1

@@ -65,6 +65,13 @@ All listed features have been cross-verified against the active codebase and aut
 
 ## 2. Recently Completed Work
 
+- **Prometheus `/metrics` Observability, CI Coverage Gate & Docker Smoke Check (2026-12-19)**:
+  - `src/metrics.py`: **NEW** — thread-safe Prometheus 0.0.4 metrics registry using `bisect.bisect_left` (`O(log B)`) latency histogram buckets, HTTP/inference outcome counters, class prediction counters, cache hit/miss gauges, and `429` rate-limit rejection counter.
+  - `src/api.py` & `src/security.py`: exposed public `GET /metrics` endpoint and wired HTTP/inference/rate-limit telemetry hooks.
+  - `.github/workflows/ci.yml`: enforced `--cov-fail-under=80` in `quality-and-tests` and added `docker-smoke-test` job (`docker build` + `/health` container liveness probe).
+  - `tests/test_metrics_and_ci.py`: **NEW** — 2 tests verifying Prometheus exposition formatting and CI YAML contract.
+  - Validation (2026-12-19): `./venv/bin/pytest tests/ -q --cov=src --cov-fail-under=80 --ignore=tests/test_inference.py --ignore=tests/test_full_stack.py` → `295 passed in 67.85s` (`84.49%` total coverage).
+
 - **Content-Addressable SHA-256 LRU Cache & Sliding-Window Rate Limiting (2026-12-19)**:
   - `src/cache.py`: **NEW** — thread-safe `O(1)` `InferenceLRUCache` backed by `collections.OrderedDict` with TTL expiration and SHA-256 payload keys (`make_cache_key`).
   - `src/security.py`: added `O(1)` amortized `SlidingWindowRateLimiter` using monotonic `collections.deque` buckets and periodic stale-bucket sweeping, plus `require_rate_limit()` dependency returning HTTP `429` with `Retry-After` & `X-RateLimit-*` headers.
